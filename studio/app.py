@@ -9,7 +9,10 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import inspect
+import os
+import subprocess
 import sys
 import warnings
 from pathlib import Path
@@ -23,16 +26,19 @@ import gradio as gr
 
 from studio_lib.errors import humanize
 from studio_lib.materials import (
-    add_cut,
-    apply_editor,
-    delete_segment,
-    editor_values,
-    example_materials,
-    readiness_note,
-    segment_choices,
-    segment_table,
-    segments_ready,
+    MAX_SEGMENTS,
+    add_mark,
+    apply_slot_text,
     build_job_inputs,
+    confirm_segments,
+    example_materials,
+    format_seconds,
+    marks_from_segments,
+    parse_seconds,
+    readiness_note,
+    remove_mark_at,
+    remove_segment,
+    segments_ready,
 )
 from studio_lib.pipeline import (
     InputError,
@@ -99,6 +105,62 @@ VIDEO_RELABEL_HEAD = """
   else document.addEventListener("DOMContentLoaded", start);
 })();
 </script>
+<script>
+(function () {
+  function clickId(id) {
+    var root = document.getElementById(id);
+    if (!root) return;
+    var btn = root.matches("button") ? root : root.querySelector("button");
+    if (btn) btn.click();
+  }
+  var lastSrc = "";
+  function pushDuration() {
+    var video = document.querySelector("#clip-video video");
+    var src = video ? (video.currentSrc || video.src || "") : "";
+    if (src !== lastSrc) {
+      lastSrc = src;
+      window.__nfSentDuration = null;
+    }
+    if (!video || !isFinite(video.duration) || video.duration <= 0 || video.duration === Infinity) return;
+    var shown = Math.round(video.duration * 100) / 100;
+    if (window.__nfSentDuration === shown) return;
+    window.__nfSentDuration = shown;
+    window.__nfDuration = shown;
+    clickId("btn-read-duration");
+  }
+  document.addEventListener("click", function (event) {
+    var bar = event.target.closest && event.target.closest("#nf-mark-bar");
+    if (bar && !bar.classList.contains("is-wait")) {
+      var duration = Number(bar.dataset.duration);
+      if (isFinite(duration) && duration > 0) {
+        var rect = bar.getBoundingClientRect();
+        if (rect.width) {
+          var ratio = (event.clientX - rect.left) / rect.width;
+          ratio = Math.min(1, Math.max(0, ratio));
+          var t = Math.round(ratio * duration * 100) / 100;
+          var video = document.querySelector("#clip-video video");
+          if (video && isFinite(video.duration)) {
+            video.pause();
+            var ceiling = Math.max(0, video.duration - 0.01);
+            video.currentTime = Math.min(Math.max(t, 0), ceiling);
+          }
+          window.__nfPendingMark = t;
+          clickId("btn-mark-mouse");
+        }
+      }
+      return;
+    }
+    var block = event.target.closest && event.target.closest(".nf-time-block");
+    if (!block) return;
+    var start = Number(block.dataset.start);
+    var player = document.querySelector("#clip-video video");
+    if (!player || !isFinite(start)) return;
+    player.pause();
+    try { player.currentTime = start; } catch (err) {}
+  });
+  setInterval(pushDuration, 400);
+})();
+</script>
 """
 
 EMPTY_OVERVIEW = """
@@ -113,10 +175,26 @@ def _fresh_state(state: dict | None) -> dict:
     data = dict(state or {})
     data["wizard_step"] = int(data.get("wizard_step") or 1)
     data["max_reached"] = int(data.get("max_reached") or 1)
-    data["segments"] = list(data.get("segments") or [])
+    data["segments"] = [dict(row) for row in (data.get("segments") or [])]
+    marks = []
+    for mark in data.get("marks") or []:
+        parsed = parse_seconds(mark)
+        if parsed is not None:
+            marks.append(parsed)
+    data["marks"] = marks
     data["title"] = str(data.get("title") or "")
-    active = data.get("active")
-    data["active"] = None if active is None or active == "" else active
+    phase = data.get("phase")
+    data["phase"] = phase if phase in {"mark", "write"} else "mark"
+    duration = parse_seconds(data.get("duration"))
+    data["duration"] = duration if duration else None
+    data["notice"] = str(data.get("notice") or "")
+    data["video_path"] = str(data.get("video_path") or "")
+    pending = data.get("pending_delete")
+    try:
+        data["pending_delete"] = int(pending) if pending not in (None, "") else None
+    except (TypeError, ValueError):
+        data["pending_delete"] = None
+    data["active"] = None
     return data
 
 
@@ -215,27 +293,198 @@ def _remember(state: dict, result) -> dict:
     data["wizard_step"] = state["wizard_step"]
     data["max_reached"] = state["max_reached"]
     data["segments"] = state.get("segments") or []
+    data["marks"] = state.get("marks") or []
+    data["duration"] = state.get("duration")
+    data["phase"] = state.get("phase") or "mark"
+    data["notice"] = state.get("notice") or ""
+    data["pending_delete"] = state.get("pending_delete")
+    data["video_path"] = state.get("video_path") or ""
     data["active"] = state.get("active")
     data["title"] = state.get("title") or ""
     return data
 
 
-def _editor_pack(segments, active):
-    start, end, visual, narration = editor_values(segments, active)
-    value = None if active is None or not segments else str(int(active))
+_UNSET = object()
+
+
+def _video_path(video: Any) -> str | None:
+    if not video:
+        return None
+    if isinstance(video, str):
+        return video if os.path.isfile(video) else None
+    if isinstance(video, dict):
+        for key in ("path", "name", "video"):
+            found = _video_path(video.get(key))
+            if found:
+                return found
+    name = getattr(video, "name", None)
+    if isinstance(name, str) and os.path.isfile(name):
+        return name
+    return None
+
+
+def probe_duration(path: str) -> float | None:
+    try:
+        output = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                path,
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=8,
+            text=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_seconds(output.strip())
+
+
+def _duration_html(state: dict) -> str:
+    duration = state.get("duration")
+    if not duration:
+        return '<p class="nf-hint">上传视频后，这里会显示视频长度。结尾用视频自己的结束时间。</p>'
     return (
-        segment_table(segments),
-        gr.update(choices=segment_choices(segments), value=value),
-        start,
-        end,
-        visual,
-        narration,
-        gr.update(interactive=segments_ready(segments)),
+        f'<p class="nf-hint">视频长度 {format_seconds(duration)} 秒。'
+        "每个点都是从这里切开，结尾不用再点。</p>"
     )
 
 
-def go_step(target: int, state):
+def _timeline_html(duration: float | None, marks: list[float]) -> str:
+    if not duration:
+        return '<div class="nf-mark-bar is-wait" id="nf-mark-bar"><span>先上传视频，等读到长度</span></div>'
+    ticks = []
+    for mark in marks:
+        percent = max(0.0, min(100.0, 100.0 * float(mark) / float(duration)))
+        label = html.escape(format_seconds(mark))
+        ticks.append(f'<i class="nf-mark-tick" style="left:{percent:.4f}%" title="{label} 秒"></i>')
+    return (
+        f'<div class="nf-mark-bar" id="nf-mark-bar" data-duration="{float(duration):.4f}" '
+        'role="presentation" aria-label="在时间条上点一个位置来标记">'
+        '<span class="nf-mark-caption">点这里标记</span>'
+        + "".join(ticks)
+        + "</div>"
+    )
+
+
+def _marks_html(marks: list[float]) -> str:
+    if not marks:
+        return '<p class="nf-hint">还没有点。直接按「确定分段」，会得到从头到尾的一段。</p>'
+    items = "".join(f"<li>{html.escape(format_seconds(mark))} 秒</li>" for mark in marks)
+    return f'<div class="nf-mark-list"><p>已打的点，都是从这里切开</p><ol>{items}</ol></div>'
+
+
+def _block_html(index: int, row: dict) -> str:
+    start = format_seconds(row["start_s"])
+    end = format_seconds(row["end_s"])
+    return (
+        f'<div class="nf-time-block" data-start="{float(row["start_s"])}">'
+        f'<span class="nf-time-index">第 {index + 1} 段</span>'
+        f'<strong class="nf-time-range">{html.escape(start)} 秒 → {html.escape(end)} 秒</strong>'
+        "</div>"
+    )
+
+
+def _notice_html(notice: str) -> str:
+    if not notice:
+        return ""
+    return f'<div class="nf-keep-note">{html.escape(notice)}</div>'
+
+
+def _next_update(state: dict):
+    ready = (
+        state.get("phase") == "write"
+        and bool(state.get("segments"))
+        and state.get("pending_delete") is None
+    )
+    return gr.update(interactive=bool(ready))
+
+
+def _mark_choices(marks: list[float]) -> list[tuple[str, str]]:
+    return [(f"{format_seconds(mark)} 秒", str(index)) for index, mark in enumerate(marks)]
+
+
+def materials_updates(state: dict):
+    writing = state.get("phase") == "write"
+    segments = list(state.get("segments") or []) if writing else []
+    pending = state.get("pending_delete") if writing else None
+    if pending is not None and (pending < 0 or pending >= len(state.get("segments") or [])):
+        pending = None
+    notice = _notice_html(state.get("notice") or "") if writing else ""
+    confirm_copy = f"确定删掉第 {pending + 1} 段？这段文案会一起去掉。" if pending is not None else ""
+    updates = [
+        gr.update(value=_duration_html(state)),
+        gr.update(value=_timeline_html(state.get("duration"), state.get("marks") or [])),
+        gr.update(value=_marks_html(state.get("marks") or [])),
+        gr.update(choices=_mark_choices(state.get("marks") or []), value=None),
+        gr.update(visible=not writing),
+        gr.update(visible=writing),
+        gr.update(value=notice, visible=bool(notice)),
+        gr.update(visible=pending is not None),
+        gr.update(value=confirm_copy, visible=pending is not None),
+        gr.update(visible=pending is not None),
+        gr.update(visible=pending is not None),
+    ]
+    for index in range(MAX_SEGMENTS):
+        if index < len(segments):
+            row = segments[index]
+            updates.extend(
+                [
+                    gr.update(visible=True),
+                    gr.update(value=_block_html(index, row)),
+                    gr.update(value=row.get("narration") or ""),
+                    gr.update(value=row.get("visual") or ""),
+                    gr.update(visible=True),
+                ]
+            )
+        else:
+            updates.extend(
+                [
+                    gr.update(visible=False),
+                    gr.update(value=""),
+                    gr.update(value=""),
+                    gr.update(value=""),
+                    gr.update(visible=False),
+                ]
+            )
+    updates.append(_next_update(state))
+    return tuple(updates)
+
+
+def full_step1(state: dict, note: str = ""):
+    return (*materials_updates(state), *view(state, content={"step1_note": note}))
+
+
+def _noop_full():
+    return tuple(gr.update() for _ in full_step1(_fresh_state({}), ""))
+
+
+def _apply_slots(state: dict, slots: tuple) -> dict:
+    if not slots or state.get("phase") != "write":
+        return state
+    if len(slots) < MAX_SEGMENTS:
+        return state
+    narrations = list(slots[:MAX_SEGMENTS])
+    visuals = list(slots[MAX_SEGMENTS : MAX_SEGMENTS * 2])
+    state["segments"] = apply_slot_text(state["segments"], narrations, visuals)
+    return state
+
+
+def _titled(state: dict, title: Any) -> dict:
+    state["title"] = (title or "").strip()
+    return state
+
+
+def go_step(target: int, state, title=_UNSET, *slots):
     state = _fresh_state(state)
+    if title is not _UNSET:
+        _titled(state, title)
+    _apply_slots(state, slots)
     dest = clamp_wizard_target(target, state["max_reached"])
     extra = ""
     if dest is None:
@@ -251,52 +500,44 @@ def go_back(state):
     return view(state)
 
 
-def _commit(state, title, active, start, end, visual, narration):
-    state = _fresh_state(state)
-    state["title"] = (title or "").strip()
-    segments, new_active, message = apply_editor(state["segments"], active, start, end, visual, narration)
-    state["segments"] = segments
-    state["active"] = new_active
-    return state, message
-
-
-def go_next(state, title, active, start, end, visual, narration):
-    state, message = _commit(state, title, active, start, end, visual, narration)
+def go_next(state, title, *slots):
+    state = _titled(_fresh_state(state), title)
+    state["pending_delete"] = None
+    _apply_slots(state, slots)
+    if state.get("phase") != "write" or not state["segments"]:
+        state["wizard_step"] = 1
+        return full_step1(state, "还没有分段。")
     if not segments_ready(state["segments"]):
         state["wizard_step"] = 1
-        note = message or readiness_note(state["segments"])
-        if message and message not in note:
-            note = f"{message} {readiness_note(state['segments'])}"
-        return (
-            *_editor_pack(state["segments"], state["active"]),
-            *view(state, content={"step1_note": note}),
-        )
+        return full_step1(state, readiness_note(state["segments"]))
     state["wizard_step"] = 2
     state["max_reached"] = max(state["max_reached"], 2)
-    return (
-        *_editor_pack(state["segments"], state["active"]),
-        *view(state, content={"step1_note": "口播已记下。"}),
-    )
+    return full_step1(state, "口播已记下。")
 
 
 def load_demo(state):
     title, segments, strategy, cps, must_keep, ratio = example_materials()
     state = _fresh_state(state)
     state["wizard_step"] = 1
+    state["max_reached"] = 1
     state["segments"] = segments
-    state["active"] = 0 if segments else None
+    state["phase"] = "write"
     state["title"] = title
+    state["duration"] = float(segments[-1]["end_s"]) if segments else None
+    state["marks"] = marks_from_segments(segments, state["duration"])
+    state["notice"] = ""
+    state["pending_delete"] = None
+    state["video_path"] = ""
     note = "示例已填好，4 段口播。"
     return (
         gr.update(value=None),
-        0,
+        None,
         title,
-        *_editor_pack(segments, state["active"]),
         strategy,
         cps,
         must_keep,
         ratio,
-        *view(state, content={"step1_note": note}),
+        *full_step1(state, note),
     )
 
 
@@ -465,78 +706,136 @@ def on_pick(segment_id, state):
     return revised, original, meta
 
 
-MARK_JS = """
-(playhead, session) => {
-  const video = document.querySelector("#clip-video video");
-  let t = Number(playhead);
-  if (!Number.isFinite(t)) t = 0;
-  if (video && Number.isFinite(video.currentTime) && video.currentTime > 0.05) {
-    t = video.currentTime;
-  }
-  return [Math.round(t * 100) / 100, session];
+MOUSE_MARK_JS = """
+(moment, state) => {
+  const value = window.__nfPendingMark;
+  window.__nfPendingMark = null;
+  return [value, state];
 }
 """
 
+DURATION_JS = """
+(value, state) => [window.__nfDuration, state]
+"""
 
-def on_add_mark(playhead, state):
+_CLOSE_MARK = 0.05
+
+
+def on_add_mark(moment, state):
     state = _fresh_state(state)
-    segments, active, message = add_cut(state["segments"], playhead)
+    marks, message = add_mark(state.get("marks"), moment, state.get("duration"))
+    state["marks"] = marks
+    return full_step1(state, message)
+
+
+def on_remove_mark(choice, state):
+    state = _fresh_state(state)
+    marks, message = remove_mark_at(state.get("marks"), choice)
+    state["marks"] = marks
+    return full_step1(state, message)
+
+
+def on_confirm(state, title):
+    state = _titled(_fresh_state(state), title)
+    state["pending_delete"] = None
+    if not state.get("duration"):
+        return full_step1(state, "还没读到视频长度。请先上传视频，等画面出来再确定。")
+    segments, notice = confirm_segments(state.get("marks"), state["duration"], state.get("segments"))
+    if len(segments) > MAX_SEGMENTS:
+        return full_step1(state, f"一次最多 {MAX_SEGMENTS} 段。先去掉几个点。")
     state["segments"] = segments
-    state["active"] = active
-    try:
-        shown = round(float(playhead), 2)
-    except (TypeError, ValueError):
-        shown = 0
-    return (
-        shown,
-        *_editor_pack(segments, active),
-        *view(state, content={"step1_note": message}),
-    )
+    state["notice"] = notice
+    state["phase"] = "write"
+    if not state.get("marks"):
+        note = (
+            f"没有切开。这一整段是 0 秒 → {format_seconds(state['duration'])} 秒。"
+            "在右边写口播。"
+        )
+    else:
+        note = f"已分成 {len(segments)} 段。左边是时间，右边写口播。"
+    if notice:
+        note += "被并掉的字还留在上面，没有删掉。"
+    return full_step1(state, note)
 
 
-def on_save_segment(state, title, active, start, end, visual, narration):
-    state, message = _commit(state, title, active, start, end, visual, narration)
-    note = message or readiness_note(state["segments"])
-    if message and readiness_note(state["segments"]) not in message:
-        note = f"{message} {readiness_note(state['segments'])}"
-    return (
-        *_editor_pack(state["segments"], state["active"]),
-        *view(state, content={"step1_note": note}),
-    )
+def on_back_to_marks(state, title, *slots):
+    state = _titled(_fresh_state(state), title)
+    _apply_slots(state, slots)
+    state["phase"] = "mark"
+    state["pending_delete"] = None
+    return full_step1(state, "可以改点。改完再按一次「确定分段」。已经写的字会跟着原来的段。")
 
 
-def on_delete_segment(state, active):
+def on_ask_delete(index, state, title, *slots):
+    state = _titled(_fresh_state(state), title)
+    _apply_slots(state, slots)
+    if state.get("phase") != "write" or index < 0 or index >= len(state["segments"]):
+        state["pending_delete"] = None
+        return full_step1(state, "先选定要删的一段。")
+    state["pending_delete"] = index
+    return full_step1(state, f"确定删掉第 {index + 1} 段？这段文案会一起去掉。")
+
+
+def on_cancel_delete(state):
     state = _fresh_state(state)
-    segments, new_active, message = delete_segment(state["segments"], active)
+    state["pending_delete"] = None
+    return full_step1(state, "没有删。")
+
+
+def on_do_delete(state, title, *slots):
+    state = _titled(_fresh_state(state), title)
+    _apply_slots(state, slots)
+    index = state.get("pending_delete")
+    state["pending_delete"] = None
+    segments, message = remove_segment(state.get("segments"), index)
     state["segments"] = segments
-    state["active"] = new_active
-    return (
-        *_editor_pack(segments, new_active),
-        *view(state, content={"step1_note": message}),
-    )
+    if not segments:
+        state["phase"] = "mark"
+        state["notice"] = ""
+    return full_step1(state, message)
 
 
-def on_open_segment(active, state):
+def on_video(video, state):
+    path = _video_path(video)
+    if not path:
+        return _noop_full()
     state = _fresh_state(state)
-    start, end, visual, narration = editor_values(state["segments"], active)
-    if start is None and end is None and not visual and not narration:
-        return gr.update(), gr.update(), gr.update(), gr.update(), state
-    state["active"] = active
-    return start, end, visual, narration, state
+    if path != state.get("video_path"):
+        state["video_path"] = path
+        state["segments"] = []
+        state["marks"] = []
+        state["notice"] = ""
+        state["phase"] = "mark"
+        state["pending_delete"] = None
+        state["wizard_step"] = 1
+        state["max_reached"] = 1
+        state["duration"] = None
+    duration = probe_duration(path)
+    if duration:
+        state["duration"] = duration
+        state["marks"] = [mark for mark in state["marks"] if _CLOSE_MARK < mark < duration - _CLOSE_MARK]
+        note = f"视频长度 {format_seconds(duration)} 秒。可以打点，也可以直接确定分段。"
+    else:
+        note = "视频已上传。等读到长度后就可以打点。"
+    return full_step1(state, note)
 
 
-def on_segment_row(evt: gr.SelectData, state):
+def on_browser_duration(value, state):
     state = _fresh_state(state)
-    index = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
-    try:
-        index = int(index)
-    except (TypeError, ValueError):
-        return gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), state
-    if index < 0 or index >= len(state["segments"]):
-        return gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), state
-    state["active"] = str(index)
-    start, end, visual, narration = editor_values(state["segments"], index)
-    return gr.update(value=str(index)), start, end, visual, narration, state
+    duration = parse_seconds(value)
+    if duration is None or duration <= 0:
+        return _noop_full()
+    old = state.get("duration")
+    if old is not None and abs(float(old) - duration) < 0.2:
+        return _noop_full()
+    state["duration"] = duration
+    state["marks"] = [mark for mark in state["marks"] if _CLOSE_MARK < mark < duration - _CLOSE_MARK]
+    if old is not None and state.get("phase") == "write":
+        state["phase"] = "mark"
+        note = "视频长度变了。请重新确定分段。已经写过的字还在。"
+    else:
+        note = f"视频长度 {format_seconds(duration)} 秒。可以打点，也可以直接确定分段。"
+    return full_step1(state, note)
 
 
 def on_table_select(evt: gr.SelectData, state):
@@ -654,64 +953,81 @@ def build_ui() -> gr.Blocks:
                 padding=False,
             )
             title_box = gr.Textbox(label="这条口播叫什么", placeholder="例如：馒头为什么会胀起来")
-            with gr.Group(elem_classes=["nf-zone"]):
-                gr.HTML('<h2 class="nf-section nf-subhead">视频与打点</h2>', padding=False)
-                clip = gr.Video(
-                    label="本地视频（可选）",
-                    sources=["upload"],
-                    interactive=True,
-                    height=320,
-                    elem_id="clip-video",
+            clip = gr.Video(
+                label="视频",
+                sources=["upload"],
+                interactive=True,
+                height=320,
+                elem_id="clip-video",
+            )
+            duration_md = gr.HTML(_duration_html(_fresh_state({})), padding=False)
+            with gr.Group(visible=True, elem_classes=["nf-zone"]) as mark_zone:
+                gr.HTML('<h2 class="nf-section nf-subhead">打点</h2>', padding=False)
+                gr.HTML(
+                    '<p class="nf-hint">分几段不用事先定。在时间条上用鼠标点一个位置，就会在那里标一个点。也可以先填秒数，再按「用这个时间标记」。每个点都是从这里切开。</p>',
+                    padding=False,
                 )
+                timeline_html = gr.HTML(_timeline_html(None, []), padding=False)
                 with gr.Row():
-                    playhead = gr.Number(
-                        value=0,
-                        label="当前播放位置（秒）",
-                        info="无视频时填秒数。",
-                        elem_id="playhead",
+                    mark_time = gr.Number(
+                        value=None,
+                        label="时间点（秒）",
+                        info="例如 3.5",
+                        elem_id="mark-time",
                         precision=2,
                         minimum=0,
                     )
-                    btn_mark = gr.Button("在当前播放位置添加分段点", variant="secondary")
-            with gr.Group(elem_classes=["nf-zone"]):
-                gr.HTML('<h2 class="nf-section nf-subhead">分段</h2>', padding=False)
-                seg_table = gr.Dataframe(
-                    headers=["段", "起（秒）", "止（秒）", "时长", "口播"],
-                    datatype=["str", "str", "str", "str", "str"],
-                    value=[],
-                    interactive=False,
-                    wrap=True,
-                    show_label=False,
-                    max_height=240,
-                    elem_id="clip-table",
-                )
-            with gr.Group(elem_classes=["nf-zone", "nf-editor"]):
-                gr.HTML('<h2 class="nf-section nf-subhead">逐段写口播</h2>', padding=False)
+                    btn_typed = gr.Button("用这个时间标记", variant="secondary")
+                marks_html = gr.HTML(_marks_html([]), padding=False)
+                with gr.Row():
+                    mark_pick = gr.Dropdown(label="要去掉的点", choices=[], value=None)
+                    btn_remove = gr.Button("去掉这个点", variant="secondary")
+                btn_confirm = gr.Button("确定分段", variant="primary")
+            with gr.Group(visible=False, elem_classes=["nf-zone"]) as write_zone:
+                gr.HTML('<h2 class="nf-section nf-subhead">分段和口播</h2>', padding=False)
                 gr.HTML(
-                    '<p class="nf-hint">点一行，写下口播，再保存。</p>',
+                    '<p class="nf-hint">左边是这一段从哪到哪，右边直接写要念的话。时间先锁着。要改点，按「返回改点」，改完再确定一次。点左边的时间，画面会跳到这段开头。</p>',
                     padding=False,
                 )
-                seg_pick = gr.Dropdown(label="点开一段", choices=[], value=None, elem_id="seg-pick")
-                with gr.Row():
-                    seg_start = gr.Number(label="开始秒", precision=2, minimum=0)
-                    seg_end = gr.Number(label="结束秒", precision=2, minimum=0)
-                seg_visual = gr.Textbox(
-                    label="画面里有什么",
-                    lines=2,
-                    placeholder="可选",
-                )
-                seg_narration = gr.Textbox(
-                    label="这一段的口播",
-                    lines=4,
-                    placeholder="这一段要念的话",
-                )
-                with gr.Row():
-                    btn_save = gr.Button("保存这一段", variant="secondary")
-                    btn_delete = gr.Button("删掉这一段", variant="secondary")
+                notice_html = gr.HTML("", padding=False, visible=False)
+                with gr.Row(visible=False) as confirm_row:
+                    confirm_text = gr.Markdown("", visible=False)
+                    btn_delete_yes = gr.Button("确定删掉", variant="primary", visible=False)
+                    btn_delete_no = gr.Button("取消", variant="secondary", visible=False)
+                seg_rows = []
+                seg_blocks = []
+                seg_narrations = []
+                seg_visuals = []
+                seg_deletes = []
+                for _index in range(MAX_SEGMENTS):
+                    with gr.Row(visible=False, elem_classes=["nf-seg-row"]) as seg_row:
+                        with gr.Column(scale=1, min_width=148):
+                            seg_block = gr.HTML(padding=False)
+                        with gr.Column(scale=5, min_width=220):
+                            seg_narration = gr.Textbox(
+                                label="这一段的口播",
+                                lines=3,
+                                placeholder="这一段要念的话",
+                            )
+                            seg_visual = gr.Textbox(
+                                label="画面里有什么（可选）",
+                                lines=1,
+                                placeholder="不写也能继续",
+                            )
+                        seg_delete = gr.Button("删掉这一段", variant="secondary", scale=0)
+                    seg_rows.append(seg_row)
+                    seg_blocks.append(seg_block)
+                    seg_narrations.append(seg_narration)
+                    seg_visuals.append(seg_visual)
+                    seg_deletes.append(seg_delete)
+                btn_back_marks = gr.Button("返回改点", variant="secondary")
             with gr.Row(elem_classes=["nf-actions"]):
                 btn_demo = gr.Button("一键演示", variant="secondary")
                 btn_next = gr.Button("下一步", variant="primary", interactive=False)
             step1_note = gr.Markdown("还没有分段。")
+            duration_box = gr.Number(value=None, elem_id="video-duration", precision=2)
+            btn_mouse = gr.Button("鼠标标记", elem_id="btn-mark-mouse")
+            btn_read_duration = gr.Button("读取长度", elem_id="btn-read-duration")
 
         with gr.Group(visible=False, elem_id="step-2", elem_classes=["nf-step-panel"]) as panel2:
             gr.HTML(
@@ -792,7 +1108,21 @@ def build_ui() -> gr.Blocks:
                 btn_again_materials = gr.Button("再改一次：改材料", variant="secondary")
                 btn_again_strategy = gr.Button("再改一次：选怎么改", variant="primary")
 
-        session = gr.State({"wizard_step": 1, "max_reached": 1, "segments": [], "active": None, "title": ""})
+        session = gr.State(
+            {
+                "wizard_step": 1,
+                "max_reached": 1,
+                "segments": [],
+                "marks": [],
+                "duration": None,
+                "phase": "mark",
+                "notice": "",
+                "pending_delete": None,
+                "video_path": "",
+                "active": None,
+                "title": "",
+            }
+        )
         gr.HTML(FOOTER_HTML, padding=False)
 
         outputs = [
@@ -822,47 +1152,67 @@ def build_ui() -> gr.Blocks:
             session,
         ]
         settings_inputs = [strategy, chars_per_sec, must_keep, expand_short_ratio]
-        editor_outputs = [seg_table, seg_pick, seg_start, seg_end, seg_visual, seg_narration, btn_next]
-        editor_inputs = [session, title_box, seg_pick, seg_start, seg_end, seg_visual, seg_narration]
+        material_outputs = [
+            duration_md,
+            timeline_html,
+            marks_html,
+            mark_pick,
+            mark_zone,
+            write_zone,
+            notice_html,
+            confirm_row,
+            confirm_text,
+            btn_delete_yes,
+            btn_delete_no,
+        ]
+        for index in range(MAX_SEGMENTS):
+            material_outputs.extend(
+                [seg_rows[index], seg_blocks[index], seg_narrations[index], seg_visuals[index], seg_deletes[index]]
+            )
+        material_outputs.append(btn_next)
+        slot_inputs = [*seg_narrations, *seg_visuals]
+        step_inputs = [session, title_box, *slot_inputs]
+        full_outputs = [*material_outputs, *outputs]
 
-        nav1.click(lambda state: go_step(1, state), inputs=[session], outputs=outputs, show_progress="hidden")
-        nav2.click(lambda state: go_step(2, state), inputs=[session], outputs=outputs, show_progress="hidden")
-        nav3.click(lambda state: go_step(3, state), inputs=[session], outputs=outputs, show_progress="hidden")
-        nav4.click(lambda state: go_step(4, state), inputs=[session], outputs=outputs, show_progress="hidden")
+        def _nav(target):
+            def _go(state, title, *slots):
+                return go_step(target, state, title, *slots)
+
+            return _go
+
+        nav1.click(_nav(1), inputs=step_inputs, outputs=outputs, show_progress="hidden")
+        nav2.click(_nav(2), inputs=step_inputs, outputs=outputs, show_progress="hidden")
+        nav3.click(_nav(3), inputs=step_inputs, outputs=outputs, show_progress="hidden")
+        nav4.click(_nav(4), inputs=step_inputs, outputs=outputs, show_progress="hidden")
         btn_back.click(go_back, inputs=[session], outputs=outputs, show_progress="hidden")
-        btn_next.click(go_next, inputs=editor_inputs, outputs=[*editor_outputs, *outputs], show_progress="hidden")
-        btn_again_materials.click(lambda state: go_step(1, state), inputs=[session], outputs=outputs, show_progress="hidden")
-        btn_again_strategy.click(lambda state: go_step(2, state), inputs=[session], outputs=outputs, show_progress="hidden")
+        btn_next.click(go_next, inputs=step_inputs, outputs=full_outputs, show_progress="hidden")
+        btn_again_materials.click(_nav(1), inputs=step_inputs, outputs=outputs, show_progress="hidden")
+        btn_again_strategy.click(_nav(2), inputs=step_inputs, outputs=outputs, show_progress="hidden")
 
-        btn_mark.click(
+        btn_typed.click(on_add_mark, inputs=[mark_time, session], outputs=full_outputs, show_progress="hidden")
+        btn_mouse.click(
             on_add_mark,
-            inputs=[playhead, session],
-            outputs=[playhead, *editor_outputs, *outputs],
-            js=MARK_JS,
+            inputs=[mark_time, session],
+            outputs=full_outputs,
+            js=MOUSE_MARK_JS,
             show_progress="hidden",
         )
-        btn_save.click(
-            on_save_segment,
-            inputs=editor_inputs,
-            outputs=[*editor_outputs, *outputs],
-            show_progress="hidden",
-        )
-        btn_delete.click(
-            on_delete_segment,
-            inputs=[session, seg_pick],
-            outputs=[*editor_outputs, *outputs],
-            show_progress="hidden",
-        )
-        seg_pick.change(
-            on_open_segment,
-            inputs=[seg_pick, session],
-            outputs=[seg_start, seg_end, seg_visual, seg_narration, session],
-            show_progress="hidden",
-        )
-        seg_table.select(
-            on_segment_row,
-            inputs=[session],
-            outputs=[seg_pick, seg_start, seg_end, seg_visual, seg_narration, session],
+        btn_remove.click(on_remove_mark, inputs=[mark_pick, session], outputs=full_outputs, show_progress="hidden")
+        btn_confirm.click(on_confirm, inputs=[session, title_box], outputs=full_outputs, show_progress="hidden")
+        btn_back_marks.click(on_back_to_marks, inputs=step_inputs, outputs=full_outputs, show_progress="hidden")
+        btn_delete_yes.click(on_do_delete, inputs=step_inputs, outputs=full_outputs, show_progress="hidden")
+        btn_delete_no.click(on_cancel_delete, inputs=[session], outputs=full_outputs, show_progress="hidden")
+        for index, button in enumerate(seg_deletes):
+            def _ask(state, title, *slots, chosen=index):
+                return on_ask_delete(chosen, state, title, *slots)
+
+            button.click(_ask, inputs=step_inputs, outputs=full_outputs, show_progress="hidden")
+        clip.change(on_video, inputs=[clip, session], outputs=full_outputs, show_progress="hidden")
+        btn_read_duration.click(
+            on_browser_duration,
+            inputs=[duration_box, session],
+            outputs=full_outputs,
+            js=DURATION_JS,
             show_progress="hidden",
         )
 
@@ -871,14 +1221,13 @@ def build_ui() -> gr.Blocks:
             inputs=[session],
             outputs=[
                 clip,
-                playhead,
+                mark_time,
                 title_box,
-                *editor_outputs,
                 strategy,
                 chars_per_sec,
                 must_keep,
                 expand_short_ratio,
-                *outputs,
+                *full_outputs,
             ],
             show_progress="hidden",
         )

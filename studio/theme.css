@@ -471,6 +471,119 @@ button.secondary:hover,
   gap: 10px !important;
 }
 
+.nf-mark-bar {
+  position: relative;
+  height: 46px;
+  border-radius: 14px;
+  border: 1px solid var(--ck-border-strong);
+  background: var(--ck-surface);
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.nf-mark-bar.is-wait {
+  cursor: default;
+  display: flex;
+  align-items: center;
+  padding: 0 14px;
+  color: var(--ck-text-soft);
+  font-size: 14px;
+}
+
+.nf-mark-caption {
+  position: absolute;
+  left: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--ck-muted);
+  font-size: 13px;
+  pointer-events: none;
+}
+
+.nf-mark-tick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  margin-left: -1.5px;
+  background: var(--ck-accent-a);
+  pointer-events: none;
+}
+
+.nf-mark-list {
+  margin: 0;
+  color: var(--ck-text);
+  font-size: 14px;
+}
+
+.nf-mark-list p {
+  margin: 0 0 6px;
+  color: var(--ck-text-soft);
+}
+
+.nf-mark-list ol {
+  margin: 0;
+  padding-left: 1.2em;
+}
+
+.nf-time-block {
+  background: var(--ck-surface);
+  border: 1px solid var(--ck-border-strong);
+  border-left: 3px solid var(--ck-accent-a);
+  border-radius: 14px;
+  padding: 12px 12px 10px;
+  min-height: 76px;
+  cursor: pointer;
+}
+
+.nf-time-index {
+  display: block;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--ck-accent-a);
+}
+
+.nf-time-range {
+  display: block;
+  margin-top: 8px;
+  font-size: 16px;
+  font-weight: 650;
+  color: var(--ck-text);
+}
+
+.nf-keep-note {
+  background: var(--ck-surface);
+  border: 1px solid var(--ck-border-strong);
+  border-radius: 14px;
+  padding: 12px 14px;
+  color: var(--ck-text);
+  white-space: pre-wrap;
+  line-height: 1.55;
+}
+
+.nf-seg-row {
+  align-items: flex-start !important;
+}
+
+.nf-seg-row button {
+  align-self: flex-start !important;
+  margin-top: 22px;
+}
+
+#btn-mark-mouse,
+#btn-read-duration,
+#video-duration {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  border: 0 !important;
+}
+
 .nf-step-panel .row {
   align-items: flex-end;
 }
@@ -748,7 +861,8 @@ textarea:not([rows="1"]) {
   }
 
   .nf-rail,
-  #nf-diff .cols {
+  #nf-diff .cols,
+  .nf-seg-row {
     flex-direction: column;
     grid-template-columns: 1fr;
   }

@@ -1,4 +1,8 @@
-"""第 1 步的分段材料。改稿前收成时间轴 JSON 和按段口播，不改校验脚本。"""
+"""第 1 步的分段材料。改稿前收成时间轴 JSON 和按段口播，不改校验脚本。
+
+打点只记「从这里切开」。确定分段时，开头是 0，结尾是视频自己的长度。
+再确定一次时，已写的口播跟着原来的段走。
+"""
 
 from __future__ import annotations
 
@@ -9,6 +13,9 @@ from studio_lib.align_and_rewrite import _split_paragraphs
 from studio_lib.pipeline import EXAMPLES
 
 VISUAL_FALLBACK = "（这段还没写画面）"
+MAX_SEGMENTS = 16
+_CLOSE = 0.05
+_EPS = 0.001
 
 
 def parse_seconds(value: Any) -> float | None:
@@ -23,11 +30,15 @@ def parse_seconds(value: Any) -> float | None:
     return number
 
 
-def _fmt(value: float) -> str:
+def format_seconds(value: float) -> str:
     number = round(float(value), 2)
     if number == int(number):
         return str(int(number))
     return f"{number:.2f}".rstrip("0").rstrip(".")
+
+
+def _fmt(value: float) -> str:
+    return format_seconds(value)
 
 
 def sort_segments(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -49,10 +60,40 @@ def _copy(segments: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     return copied
 
 
+def _blank(start_s: float, end_s: float) -> dict[str, Any]:
+    return {
+        "start_s": float(start_s),
+        "end_s": float(end_s),
+        "narration": "",
+        "visual": "",
+        "label": "",
+    }
+
+
+def _copy_words(dst: dict[str, Any], src: dict[str, Any]) -> None:
+    dst["narration"] = str(src.get("narration") or "").strip()
+    dst["visual"] = str(src.get("visual") or "").strip()
+    dst["label"] = str(src.get("label") or "")
+
+
+def _overlaps(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    return float(left["start_s"]) < float(right["end_s"]) - _EPS and float(right["start_s"]) < float(
+        left["end_s"]
+    ) - _EPS
+
+
+def _overlap_len(left: dict[str, Any], right: dict[str, Any]) -> float:
+    start = max(float(left["start_s"]), float(right["start_s"]))
+    end = min(float(left["end_s"]), float(right["end_s"]))
+    if end <= start + _EPS:
+        return 0.0
+    return end - start
+
+
 def overlap_message(segments: list[dict[str, Any]]) -> str:
     ordered = sort_segments(segments)
     for previous, current in zip(ordered, ordered[1:]):
-        if float(current["start_s"]) < float(previous["end_s"]) - 0.001:
+        if float(current["start_s"]) < float(previous["end_s"]) - _EPS:
             return (
                 f"{_fmt(previous['start_s'])}–{_fmt(previous['end_s'])} 秒和 "
                 f"{_fmt(current['start_s'])}–{_fmt(current['end_s'])} 秒重叠了。"
@@ -60,138 +101,254 @@ def overlap_message(segments: list[dict[str, Any]]) -> str:
     return ""
 
 
-def _index_of(segments: list[dict[str, Any]], start_s: float, end_s: float) -> int | None:
-    for index, row in enumerate(segments):
-        if abs(float(row["start_s"]) - start_s) < 0.001 and abs(float(row["end_s"]) - end_s) < 0.001:
-            return index
-    return 0 if segments else None
+def _clean_marks(marks: list[Any] | None, duration: float) -> list[float]:
+    cleaned: list[float] = []
+    for mark in marks or []:
+        moment = parse_seconds(mark)
+        if moment is None:
+            continue
+        if moment <= _CLOSE or moment >= duration - _CLOSE:
+            continue
+        if any(abs(moment - kept) < _CLOSE for kept in cleaned):
+            continue
+        cleaned.append(moment)
+    cleaned.sort()
+    return cleaned[: MAX_SEGMENTS - 1]
 
 
-def add_cut(segments: list[dict[str, Any]] | None, playhead: Any) -> tuple[list[dict[str, Any]], int | None, str]:
-    """在播放位置加一个分段点。返回新列表、要打开的下标、说明。"""
-    moment = parse_seconds(playhead)
-    current = _copy(segments)
-    if moment is None:
-        return current, None, "播放位置要是大于 0 的秒数。"
-    if moment <= 0:
-        return current, None, "先填一个大于 0 的秒数。"
-
-    for index, row in enumerate(current):
-        start = float(row["start_s"])
-        end = float(row["end_s"])
-        if abs(moment - start) < 0.05 or abs(moment - end) < 0.05:
-            return current, index, "这个时间和已有分段点太近，没有新加。"
-        if start < moment < end:
-            left = dict(row)
-            left["end_s"] = moment
-            right = {
-                "start_s": moment,
-                "end_s": end,
-                "narration": "",
-                "visual": "",
-                "label": "",
-            }
-            current[index : index + 1] = [left, right]
-            current = sort_segments(current)
-            active = _index_of(current, moment, end)
-            return current, active, f"已在 {_fmt(moment)} 秒切开。"
-
-    if not current:
-        current = [
-            {
-                "start_s": 0.0,
-                "end_s": moment,
-                "narration": "",
-                "visual": "",
-                "label": "",
-            }
-        ]
-        return current, 0, f"已加上第 1 段：0–{_fmt(moment)} 秒。"
-
-    last_end = max(float(row["end_s"]) for row in current)
-    if moment > last_end + 0.049:
-        current.append(
-            {
-                "start_s": last_end,
-                "end_s": moment,
-                "narration": "",
-                "visual": "",
-                "label": "",
-            }
-        )
-        current = sort_segments(current)
-        active = _index_of(current, last_end, moment)
-        return current, active, f"已加上一段：{_fmt(last_end)}–{_fmt(moment)} 秒。"
-
-    return current, None, "这个时间切不开。直接改起止秒。"
+def add_mark(marks: list[Any] | None, moment: Any, duration: Any) -> tuple[list[float], str]:
+    """加上一个切开的时间点。点不是一段的结尾。"""
+    duration_s = parse_seconds(duration)
+    current = _clean_marks(marks, duration_s) if duration_s else []
+    if duration_s is None or duration_s <= 0:
+        kept = []
+        for mark in marks or []:
+            parsed = parse_seconds(mark)
+            if parsed is not None and parsed > _CLOSE:
+                kept.append(parsed)
+        kept.sort()
+        return kept, "还没读到视频长度。请先上传视频。"
+    point = parse_seconds(moment)
+    if point is None or point <= 0:
+        return current, "时间点要是大于 0 的秒数。"
+    if point <= _CLOSE:
+        return current, "开头不用点。点是从这里切开。"
+    if point >= duration_s - _CLOSE:
+        return current, "结尾不用点。结尾用视频自己的结束时间。"
+    for kept in current:
+        if abs(kept - point) < _CLOSE:
+            return current, "这个点和已有的点太近，没有新加。"
+    if len(current) >= MAX_SEGMENTS - 1:
+        return current, f"点太多了。一次最多分成 {MAX_SEGMENTS} 段。"
+    current.append(point)
+    current.sort()
+    return current, f"已在 {_fmt(point)} 秒标记。这个点从这里切开。"
 
 
-def apply_editor(
-    segments: list[dict[str, Any]] | None,
-    active: Any,
-    start: Any,
-    end: Any,
-    visual: str,
-    narration: str,
-) -> tuple[list[dict[str, Any]], int | None, str]:
-    """把正在编辑的一段写回列表。时间不合法时列表保持原样。"""
-    current = _copy(segments)
-    start_s = parse_seconds(start)
-    end_s = parse_seconds(end)
-    index = _active_index(active, len(current))
-    blank_editor = start_s is None and end_s is None and not (narration or "").strip() and not (visual or "").strip()
-    if index is None and blank_editor:
-        return current, None, ""
-    if start_s is None or end_s is None:
-        return current, index, "起止时间要是不小于 0 的数字。"
-    if end_s <= start_s:
-        return current, index, "结束秒要大于开始秒。"
-
-    row = {
-        "start_s": start_s,
-        "end_s": end_s,
-        "visual": (visual or "").strip(),
-        "narration": (narration or "").strip(),
-        "label": current[index].get("label", "") if index is not None else "",
-    }
-    proposed = list(current)
-    if index is None:
-        proposed.append(row)
-    else:
-        proposed[index] = row
-    proposed = sort_segments(proposed)
-    problem = overlap_message(proposed)
-    if problem:
-        return current, index, problem
-    new_index = _index_of(proposed, start_s, end_s)
-    return proposed, new_index, "这一段已记下。"
-
-
-def delete_segment(
-    segments: list[dict[str, Any]] | None,
-    active: Any,
-) -> tuple[list[dict[str, Any]], int | None, str]:
-    current = _copy(segments)
-    index = _active_index(active, len(current))
-    if index is None:
-        return current, None, "先在列表里点开要删的一段。"
-    current.pop(index)
-    if not current:
-        return [], None, "分段已清空。"
-    new_index = min(index, len(current) - 1)
-    return current, new_index, f"已删掉一段，还剩 {len(current)} 段。"
-
-
-def _active_index(active: Any, count: int) -> int | None:
-    if active is None or active == "":
-        return None
+def remove_mark_at(marks: list[Any] | None, index: Any) -> tuple[list[float], str]:
+    current: list[float] = []
+    for mark in marks or []:
+        parsed = parse_seconds(mark)
+        if parsed is not None:
+            current.append(parsed)
+    current.sort()
     try:
-        index = int(active)
+        chosen = int(index)
     except (TypeError, ValueError):
-        return None
-    if index < 0 or index >= count:
-        return None
-    return index
+        return current, "先选一个要去掉的点。"
+    if chosen < 0 or chosen >= len(current):
+        return current, "先选一个要去掉的点。"
+    gone = current.pop(chosen)
+    return current, f"已去掉 {_fmt(gone)} 秒这个点。再确定后，前后会合成一段。"
+
+
+def _bounds(marks: list[float], duration: float) -> list[float]:
+    return [0.0, *marks, float(duration)]
+
+
+def _build_segments(marks: list[float], duration: float) -> list[dict[str, Any]]:
+    fresh = []
+    edges = _bounds(marks, duration)
+    for start, end in zip(edges, edges[1:]):
+        if end - start <= _EPS:
+            continue
+        fresh.append(_blank(start, end))
+    return fresh
+
+
+def _gaps(segments: list[dict[str, Any]], duration: float) -> list[tuple[float, float]]:
+    rows = sort_segments(segments)
+    gaps: list[tuple[float, float]] = []
+    cursor = 0.0
+    for row in rows:
+        if float(row["start_s"]) > cursor + _EPS:
+            gaps.append((cursor, float(row["start_s"])))
+        cursor = max(cursor, float(row["end_s"]))
+    if duration > cursor + _EPS:
+        gaps.append((cursor, float(duration)))
+    return gaps
+
+
+def _in_untouched_gap(segment: dict[str, Any], gaps: list[tuple[float, float]], marks: list[float]) -> bool:
+    start = float(segment["start_s"])
+    end = float(segment["end_s"])
+    for gap_start, gap_end in gaps:
+        inside = start >= gap_start - _EPS and end <= gap_end + _EPS
+        if not inside:
+            continue
+        if any(gap_start + _EPS < mark < gap_end - _EPS for mark in marks):
+            return False
+        return True
+    return False
+
+
+def _merge_notice(leftovers: list[str]) -> str:
+    texts = [text.strip() for text in leftovers if text and text.strip()]
+    if not texts:
+        return ""
+    lines = ["被并掉的那段还有这些字，没有删掉。需要的话，复制回上面的口播里。"]
+    for index, text in enumerate(texts, start=1):
+        lines.append(f"（{index}）{text}")
+    return "\n".join(lines)
+
+
+def _inherit_more(old: list[dict[str, Any]], fresh: list[dict[str, Any]]) -> str:
+    """段变多：被切开的字留在前半段，新的后半段是空的。"""
+    leftovers: list[str] = []
+    index = 0
+    for src in old:
+        while index < len(fresh) and float(fresh[index]["end_s"]) <= float(src["start_s"]) + _EPS:
+            index += 1
+        if index >= len(fresh) or not _overlaps(src, fresh[index]):
+            text = str(src.get("narration") or "").strip()
+            if text:
+                leftovers.append(text)
+            continue
+        _copy_words(fresh[index], src)
+        index += 1
+        while index < len(fresh) and float(fresh[index]["start_s"]) < float(src["end_s"]) - _EPS:
+            index += 1
+    return _merge_notice(leftovers)
+
+
+def _best_host(src: dict[str, Any], fresh: list[dict[str, Any]], start_index: int) -> int | None:
+    best_index = None
+    best_overlap = 0.0
+    for index in range(start_index, len(fresh)):
+        if float(fresh[index]["start_s"]) >= float(src["end_s"]) - _EPS:
+            break
+        overlap = _overlap_len(src, fresh[index])
+        if overlap > best_overlap:
+            best_overlap = overlap
+            best_index = index
+    return best_index
+
+
+def _inherit_fewer(old: list[dict[str, Any]], fresh: list[dict[str, Any]]) -> str:
+    """段变少：合成时留更早那段的字，后面的字交给提示。"""
+    leftovers: list[str] = []
+    start_index = 0
+    for src in old:
+        host = _best_host(src, fresh, start_index)
+        text = str(src.get("narration") or "").strip()
+        if host is None:
+            if text:
+                leftovers.append(text)
+            continue
+        if fresh[host].get("_claimed"):
+            if text:
+                leftovers.append(text)
+        else:
+            _copy_words(fresh[host], src)
+            fresh[host]["_claimed"] = True
+        start_index = host
+    for segment in fresh:
+        segment.pop("_claimed", None)
+    return _merge_notice(leftovers)
+
+
+def _inherit(old: list[dict[str, Any]], fresh: list[dict[str, Any]]) -> str:
+    if not old or not fresh:
+        return ""
+    if len(old) == len(fresh):
+        for dst, src in zip(fresh, old):
+            _copy_words(dst, src)
+        return ""
+    if len(fresh) > len(old):
+        return _inherit_more(old, fresh)
+    return _inherit_fewer(old, fresh)
+
+
+def confirm_segments(
+    marks: list[Any] | None,
+    duration: Any,
+    previous: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """按切点把 0 到视频结尾分成段，并尽量留住已经写过的口播。"""
+    duration_s = parse_seconds(duration)
+    if duration_s is None or duration_s <= 0:
+        return _copy(previous), "还没读到视频长度。请先上传视频。"
+    cuts = _clean_marks(marks, duration_s)
+    fresh = _build_segments(cuts, duration_s)
+    old = sort_segments(_copy(previous))
+    if not old:
+        return fresh, ""
+    gaps = _gaps(old, duration_s)
+    kept = [segment for segment in fresh if not _in_untouched_gap(segment, gaps, cuts)]
+    if kept:
+        fresh = kept
+    return fresh, _inherit(old, fresh)
+
+
+def remove_segment(
+    segments: list[dict[str, Any]] | None,
+    index: Any,
+) -> tuple[list[dict[str, Any]], str]:
+    """删掉一整段。调用前应先问过用户。"""
+    current = _copy(segments)
+    try:
+        chosen = int(index)
+    except (TypeError, ValueError):
+        return current, "先选定要删的一段。"
+    if chosen < 0 or chosen >= len(current):
+        return current, "先选定要删的一段。"
+    current.pop(chosen)
+    if not current:
+        return [], "分段已清空。可以重新打点，再确定。"
+    return current, "已删掉这一段，里面的字也去掉了。"
+
+
+def apply_slot_text(
+    segments: list[dict[str, Any]] | None,
+    narrations: list[Any],
+    visuals: list[Any],
+) -> list[dict[str, Any]]:
+    rows = _copy(segments)
+    for index, row in enumerate(rows):
+        if index < len(narrations) and narrations[index] is not None:
+            row["narration"] = str(narrations[index]).strip()
+        if index < len(visuals) and visuals[index] is not None:
+            row["visual"] = str(visuals[index]).strip()
+    return rows
+
+
+def marks_from_segments(segments: list[dict[str, Any]] | None, duration: Any) -> list[float]:
+    duration_s = parse_seconds(duration)
+    marks: list[float] = []
+    rows = sort_segments(_copy(segments))
+    for previous, current in zip(rows, rows[1:]):
+        if abs(float(current["start_s"]) - float(previous["end_s"])) > _EPS:
+            continue
+        edge = float(previous["end_s"])
+        if edge <= _CLOSE:
+            continue
+        if duration_s is not None and edge >= duration_s - _CLOSE:
+            continue
+        if any(abs(edge - kept) < _CLOSE for kept in marks):
+            continue
+        marks.append(edge)
+    marks.sort()
+    return marks
 
 
 def segments_ready(segments: list[dict[str, Any]] | None) -> bool:
@@ -219,39 +376,6 @@ def readiness_note(segments: list[dict[str, Any]] | None) -> str:
     if missing:
         return "还没写口播：" + "、".join(f"第 {item} 段" for item in missing) + "。"
     return "口播已齐。"
-
-
-def segment_table(segments: list[dict[str, Any]] | None) -> list[list[str]]:
-    rows = []
-    for index, row in enumerate(_copy(segments), start=1):
-        duration = float(row["end_s"]) - float(row["start_s"])
-        text = row["narration"].strip()
-        if not text:
-            preview = "还没写"
-        elif len(text) > 28:
-            preview = text[:28] + "…"
-        else:
-            preview = text
-        rows.append([f"第 {index} 段", _fmt(row["start_s"]), _fmt(row["end_s"]), _fmt(duration), preview])
-    return rows
-
-
-def segment_choices(segments: list[dict[str, Any]] | None) -> list[tuple[str, str]]:
-    choices = []
-    for index, row in enumerate(_copy(segments)):
-        status = "已写" if row["narration"].strip() else "还没写"
-        label = f"第 {index + 1} 段 · {_fmt(row['start_s'])}–{_fmt(row['end_s'])} 秒 · {status}"
-        choices.append((label, str(index)))
-    return choices
-
-
-def editor_values(segments: list[dict[str, Any]] | None, active: Any) -> tuple[float | None, float | None, str, str]:
-    rows = _copy(segments)
-    index = _active_index(active, len(rows))
-    if index is None:
-        return None, None, "", ""
-    row = rows[index]
-    return float(row["start_s"]), float(row["end_s"]), row["visual"], row["narration"]
 
 
 def build_job_inputs(title: str, segments: list[dict[str, Any]] | None) -> tuple[str, str]:

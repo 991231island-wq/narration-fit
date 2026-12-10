@@ -29,9 +29,12 @@ from studio_lib.pipeline import (  # noqa: E402
     run_pipeline,
 )
 from studio_lib.materials import (  # noqa: E402
-    add_cut,
+    MAX_SEGMENTS,
+    add_mark,
     build_job_inputs,
+    confirm_segments,
     example_materials,
+    remove_segment,
     segments_ready,
 )
 from studio_lib.present import (  # noqa: E402
@@ -210,26 +213,31 @@ class StudioDryRunTests(unittest.TestCase):
         self.assertTrue(all(row["narration"].strip() for row in demo_state["segments"]))
         self.assertIn("4 段", filled[-2])
         self.assertNotIn("还不改稿", filled[-2])
-        self.assertTrue(filled[9].get("interactive"))
+        self.assertEqual(demo_state["phase"], "write")
+        self.assertTrue(
+            any(
+                isinstance(item, dict) and item.get("interactive") is True and "variant" not in item and "visible" not in item
+                for item in filled
+            )
+        )
         app_source = (STUDIO / "app.py").read_text(encoding="utf-8")
         self.assertNotIn("时间轴 JSON", app_source)
         self.assertNotIn("口播全文", app_source)
+        self.assertIn("确定分段", app_source)
+        self.assertIn("用这个时间标记", app_source)
+        self.assertNotIn("保存这一段", app_source)
 
-        blocked = studio_app.go_next(state, "", None, None, None, "", "")
+        blocked = studio_app.go_next(state, "")
         self.assertEqual(blocked[-1]["wizard_step"], 1)
-        self.assertEqual(blocked[11], "")
         self.assertIn("还没有分段", blocked[-2])
 
-        first = demo_state["segments"][0]
-        advanced = studio_app.go_next(
-            demo_state,
-            demo_state["title"],
-            0,
-            first["start_s"],
-            first["end_s"],
-            first["visual"],
-            first["narration"],
+        narrations = [row["narration"] for row in demo_state["segments"]] + [""] * (
+            MAX_SEGMENTS - len(demo_state["segments"])
         )
+        visuals = [row["visual"] for row in demo_state["segments"]] + [""] * (
+            MAX_SEGMENTS - len(demo_state["segments"])
+        )
+        advanced = studio_app.go_next(demo_state, demo_state["title"], *narrations, *visuals)
         self.assertEqual(advanced[-1]["wizard_step"], 2)
         self.assertGreaterEqual(advanced[-1]["max_reached"], 2)
         locked = studio_app.go_step(4, advanced[-1])
@@ -321,13 +329,9 @@ class StudioDryRunTests(unittest.TestCase):
         self.assertNotIn("theme=build_theme()", app_text)
 
     def test_segment_marks_become_timeline_and_draft(self):
-        segments, active, message = add_cut([], 6)
-        self.assertEqual(active, 0)
-        self.assertIn("第 1 段", message)
-        segments, active, _message = add_cut(segments, 18)
-        self.assertEqual(len(segments), 2)
-        self.assertEqual(segments[1]["start_s"], 6)
-        self.assertEqual(segments[1]["end_s"], 18)
+        segments, notice = confirm_segments([6], 18, [])
+        self.assertEqual(notice, "")
+        self.assertEqual([(row["start_s"], row["end_s"]) for row in segments], [(0, 6), (6, 18)])
         segments[0]["narration"] = "第一段口播"
         segments[1]["narration"] = "第二段口播\n仍是这一段"
         self.assertTrue(segments_ready(segments))
@@ -340,6 +344,108 @@ class StudioDryRunTests(unittest.TestCase):
         self.assertEqual(title, "馒头为什么会胀起来")
         self.assertEqual(len(example), 4)
         self.assertTrue(segments_ready(example))
+
+    def test_confirm_uses_video_end_and_keeps_written_words(self):
+        whole, _notice = confirm_segments([], 9, [])
+        self.assertEqual([(row["start_s"], row["end_s"]) for row in whole], [(0, 9)])
+
+        marked, _notice = confirm_segments([3, 8], 12, [])
+        self.assertEqual([(row["start_s"], row["end_s"]) for row in marked], [(0, 3), (3, 8), (8, 12)])
+
+        moved, notice = confirm_segments(
+            [6],
+            10,
+            [
+                {"start_s": 0, "end_s": 5, "narration": "甲", "visual": "面粉", "label": "开篇"},
+                {"start_s": 5, "end_s": 10, "narration": "乙", "visual": "", "label": ""},
+            ],
+        )
+        self.assertEqual(notice, "")
+        self.assertEqual(moved[0]["narration"], "甲")
+        self.assertEqual(moved[0]["end_s"], 6)
+        self.assertEqual(moved[0]["visual"], "面粉")
+        self.assertEqual(moved[1]["narration"], "乙")
+        self.assertEqual(moved[1]["start_s"], 6)
+
+        split, notice = confirm_segments(
+            [4],
+            10,
+            [{"start_s": 0, "end_s": 10, "narration": "整段", "visual": "画面", "label": "标"}],
+        )
+        self.assertEqual(notice, "")
+        self.assertEqual(split[0]["narration"], "整段")
+        self.assertEqual(split[0]["end_s"], 4)
+        self.assertEqual(split[1]["narration"], "")
+        self.assertEqual(split[1]["start_s"], 4)
+
+        merged, notice = confirm_segments(
+            [],
+            10,
+            [
+                {"start_s": 0, "end_s": 5, "narration": "甲", "visual": "", "label": ""},
+                {"start_s": 5, "end_s": 10, "narration": "乙", "visual": "", "label": ""},
+            ],
+        )
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["narration"], "甲")
+        self.assertIn("乙", notice)
+
+        kept, _notice = confirm_segments(
+            [5, 10],
+            20,
+            [
+                {"start_s": 0, "end_s": 5, "narration": "甲", "visual": "", "label": ""},
+                {"start_s": 10, "end_s": 20, "narration": "乙", "visual": "", "label": ""},
+            ],
+        )
+        self.assertEqual([(row["start_s"], row["end_s"], row["narration"]) for row in kept], [(0, 5, "甲"), (10, 20, "乙")])
+
+        removed, message = remove_segment(kept, 0)
+        self.assertEqual(message, "已删掉这一段，里面的字也去掉了。")
+        self.assertEqual(removed[0]["narration"], "乙")
+
+        rejected, message = add_mark([], 12, 12)
+        self.assertEqual(rejected, [])
+        self.assertIn("结尾", message)
+        added, message = add_mark([], 3.5, 12)
+        self.assertEqual(added, [3.5])
+        self.assertIn("切开", message)
+
+    def test_delete_asks_before_removing_a_segment(self):
+        import app as studio_app
+
+        state = {
+            "wizard_step": 1,
+            "max_reached": 1,
+            "segments": [],
+            "marks": [],
+            "duration": 8,
+            "phase": "mark",
+            "notice": "",
+            "pending_delete": None,
+            "title": "试用",
+        }
+        state["marks"] = [3]
+        confirmed = studio_app.on_confirm(state, "试用")
+        ready = confirmed[-1]
+        self.assertEqual(ready["phase"], "write")
+        self.assertEqual(ready["segments"][-1]["end_s"], 8)
+        self.assertEqual([row["start_s"] for row in ready["segments"]], [0, 3])
+        slots = ["前半句", "后半句"] + [""] * (MAX_SEGMENTS - 2)
+        slots += ["", ""] + [""] * (MAX_SEGMENTS - 2)
+        asked = studio_app.on_ask_delete(1, ready, "试用", *slots)
+        self.assertEqual(len(asked[-1]["segments"]), 2)
+        self.assertEqual(asked[-1]["pending_delete"], 1)
+        self.assertIn("确定删掉第 2 段", asked[-2])
+        self.assertEqual(asked[-1]["segments"][1]["narration"], "后半句")
+        cancelled = studio_app.on_cancel_delete(asked[-1])
+        self.assertIsNone(cancelled[-1]["pending_delete"])
+        self.assertEqual(len(cancelled[-1]["segments"]), 2)
+        asked_again = studio_app.on_ask_delete(1, cancelled[-1], "试用", *slots)
+        deleted = studio_app.on_do_delete(asked_again[-1], "试用", *slots)
+        self.assertEqual(len(deleted[-1]["segments"]), 1)
+        self.assertEqual(deleted[-1]["segments"][0]["narration"], "前半句")
+        self.assertIn("已删掉", deleted[-2])
 
 
 if __name__ == "__main__":
