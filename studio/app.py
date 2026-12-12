@@ -32,6 +32,7 @@ from studio_lib.materials import (
     build_job_inputs,
     confirm_segments,
     example_materials,
+    format_clock,
     format_seconds,
     marks_from_segments,
     parse_seconds,
@@ -128,7 +129,40 @@ VIDEO_RELABEL_HEAD = """
     window.__nfDuration = shown;
     clickId("btn-read-duration");
   }
+  function seekVideo(t) {
+    var video = document.querySelector("#clip-video video");
+    if (!video || !isFinite(video.duration) || !isFinite(t)) return;
+    video.pause();
+    var ceiling = Math.max(0, video.duration - 0.01);
+    try { video.currentTime = Math.min(Math.max(t, 0), ceiling); } catch (err) {}
+  }
+  function seekTyped() {
+    var input = document.querySelector("#mark-time input");
+    if (!input) return;
+    var t = Number(input.value);
+    if (input.value === "" || !isFinite(t)) return;
+    seekVideo(t);
+  }
   document.addEventListener("click", function (event) {
+    var add = event.target.closest && event.target.closest("#btn-add-mark");
+    if (add) seekTyped();
+  }, true);
+  document.addEventListener("keydown", function (event) {
+    if (event.key !== "Enter") return;
+    var inTime = event.target.closest && event.target.closest("#mark-time");
+    if (!inTime) return;
+    event.preventDefault();
+    seekTyped();
+    clickId("btn-add-mark");
+  });
+  document.addEventListener("click", function (event) {
+    var mark = event.target.closest && event.target.closest(".nf-mark");
+    if (mark && mark.dataset.index != null && mark.dataset.index !== "") {
+      event.preventDefault();
+      window.__nfPendingRemove = Number(mark.dataset.index);
+      clickId("btn-mark-remove");
+      return;
+    }
     var bar = event.target.closest && event.target.closest("#nf-mark-bar");
     if (bar && !bar.classList.contains("is-wait")) {
       var duration = Number(bar.dataset.duration);
@@ -138,12 +172,7 @@ VIDEO_RELABEL_HEAD = """
           var ratio = (event.clientX - rect.left) / rect.width;
           ratio = Math.min(1, Math.max(0, ratio));
           var t = Math.round(ratio * duration * 100) / 100;
-          var video = document.querySelector("#clip-video video");
-          if (video && isFinite(video.duration)) {
-            video.pause();
-            var ceiling = Math.max(0, video.duration - 0.01);
-            video.currentTime = Math.min(Math.max(t, 0), ceiling);
-          }
+          seekVideo(t);
           window.__nfPendingMark = t;
           clickId("btn-mark-mouse");
         }
@@ -188,6 +217,7 @@ def _fresh_state(state: dict | None) -> dict:
     duration = parse_seconds(data.get("duration"))
     data["duration"] = duration if duration else None
     data["notice"] = str(data.get("notice") or "")
+    data["mark_note"] = str(data.get("mark_note") or "")
     data["video_path"] = str(data.get("video_path") or "")
     pending = data.get("pending_delete")
     try:
@@ -297,6 +327,7 @@ def _remember(state: dict, result) -> dict:
     data["duration"] = state.get("duration")
     data["phase"] = state.get("phase") or "mark"
     data["notice"] = state.get("notice") or ""
+    data["mark_note"] = state.get("mark_note") or ""
     data["pending_delete"] = state.get("pending_delete")
     data["video_path"] = state.get("video_path") or ""
     data["active"] = state.get("active")
@@ -348,35 +379,51 @@ def probe_duration(path: str) -> float | None:
 def _duration_html(state: dict) -> str:
     duration = state.get("duration")
     if not duration:
-        return '<p class="nf-hint">上传视频后，这里会显示视频长度。结尾用视频自己的结束时间。</p>'
-    return (
-        f'<p class="nf-hint">视频长度 {format_seconds(duration)} 秒。'
-        "每个点都是从这里切开，结尾不用再点。</p>"
-    )
+        base = '<p class="nf-hint">上传视频后，这里会显示视频长度。结尾用视频自己的结束时间。</p>'
+    else:
+        base = (
+            f'<p class="nf-hint">视频长度 {html.escape(format_clock(duration))}。'
+            "每个点都是从这里切开，结尾不用再点。</p>"
+        )
+    note = str(state.get("mark_note") or "").strip()
+    if note and state.get("phase") != "write":
+        base += f'<p class="nf-mark-note">{html.escape(note)}</p>'
+    return base
+
+
+def _raised_marks(marks: list[float], duration: float) -> list[bool]:
+    """靠得很近的时间上下错开，避免叠在一起。"""
+    raised = [False] * len(marks)
+    if duration <= 0:
+        return raised
+    gap = max(float(duration) * 0.08, 0.4)
+    for index in range(1, len(marks)):
+        if float(marks[index]) - float(marks[index - 1]) < gap:
+            raised[index] = not raised[index - 1]
+    return raised
 
 
 def _timeline_html(duration: float | None, marks: list[float]) -> str:
     if not duration:
         return '<div class="nf-mark-bar is-wait" id="nf-mark-bar"><span>先上传视频，等读到长度</span></div>'
+    flags = _raised_marks(marks, float(duration))
     ticks = []
-    for mark in marks:
+    for index, mark in enumerate(marks):
         percent = max(0.0, min(100.0, 100.0 * float(mark) / float(duration)))
-        label = html.escape(format_seconds(mark))
-        ticks.append(f'<i class="nf-mark-tick" style="left:{percent:.4f}%" title="{label} 秒"></i>')
+        clock = html.escape(format_clock(mark))
+        raised = " is-raised" if flags[index] else ""
+        ticks.append(
+            f'<button type="button" class="nf-mark{raised}" style="left:{percent:.4f}%" '
+            f'data-index="{index}" aria-label="去掉 {clock}">'
+            f'<span class="nf-mark-time">{clock}</span>'
+            f'<span class="nf-mark-tick"></span></button>'
+        )
     return (
         f'<div class="nf-mark-bar" id="nf-mark-bar" data-duration="{float(duration):.4f}" '
-        'role="presentation" aria-label="在时间条上点一个位置来标记">'
-        '<span class="nf-mark-caption">点这里标记</span>'
+        'role="presentation" aria-label="时间轴。点空白处添加标记，点已有标记去掉它。">'
         + "".join(ticks)
         + "</div>"
     )
-
-
-def _marks_html(marks: list[float]) -> str:
-    if not marks:
-        return '<p class="nf-hint">还没有点。直接按「确定分段」，会得到从头到尾的一段。</p>'
-    items = "".join(f"<li>{html.escape(format_seconds(mark))} 秒</li>" for mark in marks)
-    return f'<div class="nf-mark-list"><p>已打的点，都是从这里切开</p><ol>{items}</ol></div>'
 
 
 def _block_html(index: int, row: dict) -> str:
@@ -405,10 +452,6 @@ def _next_update(state: dict):
     return gr.update(interactive=bool(ready))
 
 
-def _mark_choices(marks: list[float]) -> list[tuple[str, str]]:
-    return [(f"{format_seconds(mark)} 秒", str(index)) for index, mark in enumerate(marks)]
-
-
 def materials_updates(state: dict):
     writing = state.get("phase") == "write"
     segments = list(state.get("segments") or []) if writing else []
@@ -418,10 +461,8 @@ def materials_updates(state: dict):
     notice = _notice_html(state.get("notice") or "") if writing else ""
     confirm_copy = f"确定删掉第 {pending + 1} 段？这段文案会一起去掉。" if pending is not None else ""
     updates = [
-        gr.update(value=_duration_html(state)),
-        gr.update(value=_timeline_html(state.get("duration"), state.get("marks") or [])),
-        gr.update(value=_marks_html(state.get("marks") or [])),
-        gr.update(choices=_mark_choices(state.get("marks") or []), value=None),
+        gr.update(value=_timeline_html(state.get("duration"), state.get("marks") or []), visible=not writing),
+        gr.update(value=_duration_html(state), visible=not writing),
         gr.update(visible=not writing),
         gr.update(visible=writing),
         gr.update(value=notice, visible=bool(notice)),
@@ -456,8 +497,30 @@ def materials_updates(state: dict):
     return tuple(updates)
 
 
+_AXIS_NOTE_PREFIXES = (
+    "已在",
+    "已去掉",
+    "开头",
+    "结尾",
+    "这个点",
+    "时间点",
+    "还没读到",
+    "点太多",
+    "可以改点",
+)
+
+
 def full_step1(state: dict, note: str = ""):
-    return (*materials_updates(state), *view(state, content={"step1_note": note}))
+    """打点结果写在时间轴下面。分段之后的状态仍写在这一步最底下。"""
+    on_axis = state.get("phase") != "write" and note.startswith(_AXIS_NOTE_PREFIXES)
+    if on_axis:
+        state["mark_note"] = note
+        status = ""
+    else:
+        if state.get("phase") == "write":
+            state["mark_note"] = ""
+        status = "" if note.startswith("视频长度") else note
+    return (*materials_updates(state), *view(state, content={"step1_note": status}))
 
 
 def _noop_full():
@@ -714,6 +777,14 @@ MOUSE_MARK_JS = """
 }
 """
 
+REMOVE_MARK_JS = """
+(index, state) => {
+  const value = window.__nfPendingRemove;
+  window.__nfPendingRemove = null;
+  return [value, state];
+}
+"""
+
 DURATION_JS = """
 (value, state) => [window.__nfDuration, state]
 """
@@ -814,7 +885,7 @@ def on_video(video, state):
     if duration:
         state["duration"] = duration
         state["marks"] = [mark for mark in state["marks"] if _CLOSE_MARK < mark < duration - _CLOSE_MARK]
-        note = f"视频长度 {format_seconds(duration)} 秒。可以打点，也可以直接确定分段。"
+        note = f"视频长度 {format_clock(duration)}。可以打点，也可以直接确定分段。"
     else:
         note = "视频已上传。等读到长度后就可以打点。"
     return full_step1(state, note)
@@ -834,7 +905,7 @@ def on_browser_duration(value, state):
         state["phase"] = "mark"
         note = "视频长度变了。请重新确定分段。已经写过的字还在。"
     else:
-        note = f"视频长度 {format_seconds(duration)} 秒。可以打点，也可以直接确定分段。"
+        note = f"视频长度 {format_clock(duration)}。可以打点，也可以直接确定分段。"
     return full_step1(state, note)
 
 
@@ -960,28 +1031,31 @@ def build_ui() -> gr.Blocks:
                 height=320,
                 elem_id="clip-video",
             )
-            duration_md = gr.HTML(_duration_html(_fresh_state({})), padding=False)
-            with gr.Group(visible=True, elem_classes=["nf-zone"]) as mark_zone:
-                gr.HTML('<h2 class="nf-section nf-subhead">打点</h2>', padding=False)
-                gr.HTML(
-                    '<p class="nf-hint">分几段不用事先定。在时间条上用鼠标点一个位置，就会在那里标一个点。也可以先填秒数，再按「用这个时间标记」。每个点都是从这里切开。</p>',
-                    padding=False,
-                )
-                timeline_html = gr.HTML(_timeline_html(None, []), padding=False)
-                with gr.Row():
+            timeline_html = gr.HTML(
+                _timeline_html(None, []),
+                padding=False,
+                elem_id="nf-timeline",
+            )
+            duration_md = gr.HTML(
+                _duration_html(_fresh_state({})),
+                padding=False,
+                elem_id="nf-duration",
+            )
+            with gr.Group(visible=True, elem_classes=["nf-zone", "nf-mark-zone"]) as mark_zone:
+                with gr.Row(elem_classes=["nf-mark-add"]):
                     mark_time = gr.Number(
                         value=None,
-                        label="时间点（秒）",
-                        info="例如 3.5",
+                        label="秒",
                         elem_id="mark-time",
                         precision=2,
                         minimum=0,
                     )
-                    btn_typed = gr.Button("用这个时间标记", variant="secondary")
-                marks_html = gr.HTML(_marks_html([]), padding=False)
-                with gr.Row():
-                    mark_pick = gr.Dropdown(label="要去掉的点", choices=[], value=None)
-                    btn_remove = gr.Button("去掉这个点", variant="secondary")
+                    btn_typed = gr.Button(
+                        "添加标记",
+                        variant="secondary",
+                        elem_id="btn-add-mark",
+                        scale=0,
+                    )
                 btn_confirm = gr.Button("确定分段", variant="primary")
             with gr.Group(visible=False, elem_classes=["nf-zone"]) as write_zone:
                 gr.HTML('<h2 class="nf-section nf-subhead">分段和口播</h2>', padding=False)
@@ -1026,7 +1100,9 @@ def build_ui() -> gr.Blocks:
                 btn_next = gr.Button("下一步", variant="primary", interactive=False)
             step1_note = gr.Markdown("还没有分段。")
             duration_box = gr.Number(value=None, elem_id="video-duration", precision=2)
+            remove_index = gr.Number(value=None, elem_id="mark-remove-index", precision=0)
             btn_mouse = gr.Button("鼠标标记", elem_id="btn-mark-mouse")
+            btn_remove = gr.Button("去掉标记", elem_id="btn-mark-remove")
             btn_read_duration = gr.Button("读取长度", elem_id="btn-read-duration")
 
         with gr.Group(visible=False, elem_id="step-2", elem_classes=["nf-step-panel"]) as panel2:
@@ -1117,6 +1193,7 @@ def build_ui() -> gr.Blocks:
                 "duration": None,
                 "phase": "mark",
                 "notice": "",
+                "mark_note": "",
                 "pending_delete": None,
                 "video_path": "",
                 "active": None,
@@ -1153,10 +1230,8 @@ def build_ui() -> gr.Blocks:
         ]
         settings_inputs = [strategy, chars_per_sec, must_keep, expand_short_ratio]
         material_outputs = [
-            duration_md,
             timeline_html,
-            marks_html,
-            mark_pick,
+            duration_md,
             mark_zone,
             write_zone,
             notice_html,
@@ -1197,7 +1272,13 @@ def build_ui() -> gr.Blocks:
             js=MOUSE_MARK_JS,
             show_progress="hidden",
         )
-        btn_remove.click(on_remove_mark, inputs=[mark_pick, session], outputs=full_outputs, show_progress="hidden")
+        btn_remove.click(
+            on_remove_mark,
+            inputs=[remove_index, session],
+            outputs=full_outputs,
+            js=REMOVE_MARK_JS,
+            show_progress="hidden",
+        )
         btn_confirm.click(on_confirm, inputs=[session, title_box], outputs=full_outputs, show_progress="hidden")
         btn_back_marks.click(on_back_to_marks, inputs=step_inputs, outputs=full_outputs, show_progress="hidden")
         btn_delete_yes.click(on_do_delete, inputs=step_inputs, outputs=full_outputs, show_progress="hidden")

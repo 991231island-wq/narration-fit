@@ -34,6 +34,7 @@ from studio_lib.materials import (  # noqa: E402
     build_job_inputs,
     confirm_segments,
     example_materials,
+    format_clock,
     remove_segment,
     segments_ready,
 )
@@ -224,7 +225,10 @@ class StudioDryRunTests(unittest.TestCase):
         self.assertNotIn("时间轴 JSON", app_source)
         self.assertNotIn("口播全文", app_source)
         self.assertIn("确定分段", app_source)
-        self.assertIn("用这个时间标记", app_source)
+        self.assertIn("添加标记", app_source)
+        self.assertNotIn("用这个时间标记", app_source)
+        self.assertNotIn("要去掉的点", app_source)
+        self.assertNotIn("去掉这个点", app_source)
         self.assertNotIn("保存这一段", app_source)
 
         blocked = studio_app.go_next(state, "")
@@ -410,6 +414,54 @@ class StudioDryRunTests(unittest.TestCase):
         added, message = add_mark([], 3.5, 12)
         self.assertEqual(added, [3.5])
         self.assertIn("切开", message)
+        self.assertIn("0:03.5", message)
+        self.assertEqual(format_clock(4), "0:04")
+        self.assertEqual(format_clock(13.5), "0:13.5")
+        self.assertEqual(format_clock(86.56), "1:26.56")
+
+    def test_timeline_shows_clock_marks_without_a_list(self):
+        import app as studio_app
+
+        state = {
+            "wizard_step": 1,
+            "max_reached": 1,
+            "segments": [],
+            "marks": [],
+            "duration": 86.56,
+            "phase": "mark",
+            "notice": "",
+            "mark_note": "",
+            "pending_delete": None,
+            "title": "",
+        }
+        added = studio_app.on_add_mark(13.5, state)
+        texts = []
+        for item in added:
+            if isinstance(item, str):
+                texts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("value"), str):
+                texts.append(item["value"])
+        page = "\n".join(texts)
+        self.assertIn("0:13.5", page)
+        self.assertIn("nf-mark", page)
+        self.assertNotIn("已打的点", page)
+
+        def texts_of(result):
+            found = []
+            for item in result:
+                if isinstance(item, str):
+                    found.append(item)
+                elif isinstance(item, dict) and isinstance(item.get("value"), str):
+                    found.append(item["value"])
+            return "\n".join(found)
+
+        self.assertIn("开头不用点", texts_of(studio_app.on_add_mark(0, added[-1])))
+        close = studio_app.on_add_mark(13.52, added[-1])
+        self.assertEqual(close[-1]["marks"], [13.5])
+        self.assertIn("太近", texts_of(close))
+        removed = studio_app.on_remove_mark(0, added[-1])
+        self.assertEqual(removed[-1]["marks"], [])
+        self.assertIn("已去掉", texts_of(removed))
 
     def test_delete_asks_before_removing_a_segment(self):
         import app as studio_app

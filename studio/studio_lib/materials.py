@@ -37,6 +37,24 @@ def format_seconds(value: float) -> str:
     return f"{number:.2f}".rstrip("0").rstrip(".")
 
 
+def format_clock(value: float) -> str:
+    """和播放器一样的分:秒。有小数就留下，13.5 秒写成 0:13.5。"""
+    total = round(float(value) + 1e-9, 2)
+    if total < 0:
+        total = 0.0
+    minutes = int(total // 60)
+    seconds = round(total - minutes * 60, 2)
+    if seconds >= 60:
+        minutes += 1
+        seconds = round(seconds - 60, 2)
+    whole = int(seconds)
+    fraction = round(seconds - whole, 2)
+    if fraction < 0.005:
+        return f"{minutes}:{whole:02d}"
+    text = f"{fraction:.2f}".rstrip("0").rstrip(".")
+    return f"{minutes}:{whole:02d}{text[1:]}"
+
+
 def _fmt(value: float) -> str:
     return format_seconds(value)
 
@@ -129,7 +147,7 @@ def add_mark(marks: list[Any] | None, moment: Any, duration: Any) -> tuple[list[
         kept.sort()
         return kept, "还没读到视频长度。请先上传视频。"
     point = parse_seconds(moment)
-    if point is None or point <= 0:
+    if point is None:
         return current, "时间点要是大于 0 的秒数。"
     if point <= _CLOSE:
         return current, "开头不用点。点是从这里切开。"
@@ -142,7 +160,7 @@ def add_mark(marks: list[Any] | None, moment: Any, duration: Any) -> tuple[list[
         return current, f"点太多了。一次最多分成 {MAX_SEGMENTS} 段。"
     current.append(point)
     current.sort()
-    return current, f"已在 {_fmt(point)} 秒标记。这个点从这里切开。"
+    return current, f"已在 {format_clock(point)} 标记。这个点从这里切开。"
 
 
 def remove_mark_at(marks: list[Any] | None, index: Any) -> tuple[list[float], str]:
@@ -159,7 +177,7 @@ def remove_mark_at(marks: list[Any] | None, index: Any) -> tuple[list[float], st
     if chosen < 0 or chosen >= len(current):
         return current, "先选一个要去掉的点。"
     gone = current.pop(chosen)
-    return current, f"已去掉 {_fmt(gone)} 秒这个点。再确定后，前后会合成一段。"
+    return current, f"已去掉 {format_clock(gone)}。"
 
 
 def _bounds(marks: list[float], duration: float) -> list[float]:

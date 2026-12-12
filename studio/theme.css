@@ -471,59 +471,119 @@ button.secondary:hover,
   gap: 10px !important;
 }
 
+#clip-video {
+  margin-bottom: 0 !important;
+}
+
+#nf-timeline {
+  margin: -14px 0 8px !important;
+  padding: 0 !important;
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+#nf-duration {
+  margin: 0 0 8px !important;
+  padding: 0 !important;
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+#nf-timeline .prose,
+#nf-duration .prose {
+  padding: 0 !important;
+  margin: 0 !important;
+}
+
 .nf-mark-bar {
   position: relative;
-  height: 46px;
+  height: 78px;
   border-radius: 14px;
   border: 1px solid var(--ck-border-strong);
   background: var(--ck-surface);
-  cursor: pointer;
-  overflow: hidden;
+  cursor: crosshair;
+  overflow: visible;
+}
+
+.nf-mark-bar::before {
+  content: "";
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 16px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--ck-border-strong);
+  pointer-events: none;
 }
 
 .nf-mark-bar.is-wait {
   cursor: default;
   display: flex;
   align-items: center;
+  height: 46px;
   padding: 0 14px;
   color: var(--ck-text-soft);
   font-size: 14px;
 }
 
-.nf-mark-caption {
+.nf-mark-bar.is-wait::before {
+  display: none;
+}
+
+.nf-mark {
   position: absolute;
-  left: 12px;
-  top: 50%;
-  transform: translateY(-50%);
-  color: var(--ck-muted);
+  bottom: 8px;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  z-index: 1;
+}
+
+.nf-mark-time {
+  color: var(--ck-accent-a);
   font-size: 13px;
-  pointer-events: none;
+  font-weight: 700;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.nf-mark.is-raised .nf-mark-time {
+  margin-bottom: 12px;
 }
 
 .nf-mark-tick {
-  position: absolute;
-  top: 0;
-  bottom: 0;
   width: 3px;
-  margin-left: -1.5px;
+  height: 26px;
+  border-radius: 2px;
   background: var(--ck-accent-a);
-  pointer-events: none;
 }
 
-.nf-mark-list {
-  margin: 0;
+.nf-mark-note {
+  margin: 4px 0 0;
   color: var(--ck-text);
   font-size: 14px;
+  line-height: 1.5;
 }
 
-.nf-mark-list p {
-  margin: 0 0 6px;
-  color: var(--ck-text-soft);
+.nf-mark-zone > .styler {
+  gap: 10px !important;
+  padding-top: 12px !important;
+  padding-bottom: 14px !important;
 }
 
-.nf-mark-list ol {
-  margin: 0;
-  padding-left: 1.2em;
+.nf-mark-add {
+  align-items: flex-end !important;
+  gap: 10px !important;
 }
 
 .nf-time-block {
@@ -572,8 +632,10 @@ button.secondary:hover,
 }
 
 #btn-mark-mouse,
+#btn-mark-remove,
 #btn-read-duration,
-#video-duration {
+#video-duration,
+#mark-remove-index {
   position: absolute !important;
   width: 1px !important;
   height: 1px !important;
