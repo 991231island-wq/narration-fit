@@ -1095,8 +1095,11 @@ def build_ui() -> gr.Blocks:
                     seg_visuals.append(seg_visual)
                     seg_deletes.append(seg_delete)
                 btn_back_marks = gr.Button("返回改点", variant="secondary")
+            gr.HTML(
+                '<p class="nf-how">先上传视频。在时间轴空处用鼠标打点，或填秒数后按「添加标记」。每个点都是从这里切开，结尾用视频自己的结束时间。然后按「确定分段」。</p>',
+                padding=False,
+            )
             with gr.Row(elem_classes=["nf-actions"]):
-                btn_demo = gr.Button("一键演示", variant="secondary")
                 btn_next = gr.Button("下一步", variant="primary", interactive=False)
             step1_note = gr.Markdown("还没有分段。")
             duration_box = gr.Number(value=None, elem_id="video-duration", precision=2)
@@ -1297,21 +1300,6 @@ def build_ui() -> gr.Blocks:
             show_progress="hidden",
         )
 
-        btn_demo.click(
-            load_demo,
-            inputs=[session],
-            outputs=[
-                clip,
-                mark_time,
-                title_box,
-                strategy,
-                chars_per_sec,
-                must_keep,
-                expand_short_ratio,
-                *full_outputs,
-            ],
-            show_progress="hidden",
-        )
         btn_run.click(
             run_job,
             inputs=[session, title_box, *settings_inputs],

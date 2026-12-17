@@ -226,6 +226,8 @@ class StudioDryRunTests(unittest.TestCase):
         self.assertNotIn("口播全文", app_source)
         self.assertIn("确定分段", app_source)
         self.assertIn("添加标记", app_source)
+        self.assertIn("先上传视频。在时间轴空处用鼠标打点", app_source)
+        self.assertNotIn("一键演示", app_source)
         self.assertNotIn("用这个时间标记", app_source)
         self.assertNotIn("要去掉的点", app_source)
         self.assertNotIn("去掉这个点", app_source)
@@ -313,6 +315,11 @@ class StudioDryRunTests(unittest.TestCase):
         self.assertIn(".block.hide-container", css)
         self.assertIn('textarea[rows="1"]', css)
         self.assertIn(".nf-zone", css)
+        compact_width = "".join(css.split())
+        self.assertIn(
+            ".gradio-container{width:100%!important;max-width:var(--ck-max-width)!important;",
+            compact_width,
+        )
         self.assertIn(".nf-step-panel .nf-zone > .styler", css)
         self.assertIn("var(--ck-surface-soft)", css)
         self.assertIn("--block-title-background-fill:transparent", compact)

@@ -48,7 +48,7 @@ def _input_fix(message: str) -> str:
     rules = (
         (
             ("时间轴为空", "请上传"),
-            "上传 timeline.json，或把 JSON 贴到时间轴文本框。也可以先点「一键演示」看一份能跑的示例。",
+            "上传 timeline.json，或把 JSON 贴到时间轴文本框。",
         ),
         (
             ("无法解析", "JSON"),
@@ -56,7 +56,7 @@ def _input_fix(message: str) -> str:
         ),
         (
             ("口播全文为空", "draft"),
-            "上传 .txt，或把口播贴到全文框。点「一键演示」会填入示例原稿。",
+            "上传 .txt，或把口播贴到全文框。",
         ),
         (
             ("UTF-8", "编码"),
@@ -80,7 +80,7 @@ def _input_fix(message: str) -> str:
         ),
         (
             ("找不到段落",),
-            "在「选择段落」里点一段，再重验。若下拉是空的，先点「一键演示」或「开始改稿」。",
+            "在「选择段落」里点一段，再重验。若下拉是空的，先在第 1 步写好口播，再点「开始改稿」。",
         ),
         (
             ("请先选择",),
@@ -90,7 +90,7 @@ def _input_fix(message: str) -> str:
     for keys, fix in rules:
         if any(key in message for key in keys):
             return fix
-    return "按上面的原因改输入后再试。点「一键演示」可以回到一份已知能通过的示例。"
+    return "按上面的原因改输入后再试。"
 
 
 def advice_for_report(errors: list[str], *, strategy: str) -> str:
@@ -185,7 +185,7 @@ def humanize(exc: BaseException) -> HumanError:
         return HumanError(
             title="魔搭推理没有完成",
             reason=f"接口返回了错误，模型改稿中断{extra}。",
-            fix="稍后重试。若一直失败，先用「一键演示」确认本地脚本正常，再检查令牌和网络。",
+            fix="稍后重试。若一直失败，检查令牌和网络。本地重验不需要模型。",
         )
 
     if name == "OSError":
@@ -201,5 +201,5 @@ def humanize(exc: BaseException) -> HumanError:
     return HumanError(
         title="这一步没有完成",
         reason=reason,
-        fix="看上面的原因改输入或环境。点「一键演示」可以确认工作室本身还能跑。页面不展开调用栈。",
+        fix="看上面的原因改输入或环境。页面不展开调用栈。",
     )

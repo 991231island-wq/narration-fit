@@ -113,10 +113,14 @@ body,
   color: var(--ck-text) !important;
 }
 
+/* 外层是横向 flex。只写 max-width 时，这一栏会按内容收缩成细条。
+   width: 100% 让它撑满窗口，再被最大宽度截成 1180px，并在宽屏居中。 */
 .gradio-container {
+  width: 100% !important;
   max-width: var(--ck-max-width) !important;
   margin: 0 auto !important;
   padding: 28px 20px 56px !important;
+  box-sizing: border-box !important;
 }
 
 .nf-hero {
@@ -171,11 +175,16 @@ body,
 }
 
 .nf-note,
-.nf-hint {
+.nf-hint,
+.nf-how {
   margin: 0 0 12px;
   color: var(--ck-text-soft);
   font-size: 14px;
   line-height: 1.55;
+}
+
+.nf-how {
+  margin: 2px 0 0;
 }
 
 .nf-overview {

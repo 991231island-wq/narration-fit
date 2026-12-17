@@ -234,7 +234,7 @@ def revalidate(
 ) -> PipelineResult:
     """把编辑框里的 revised 写回 fit，再只跑脚本。scope 为 one 或 all。"""
     if not timeline or not fit or not fit.get("segments"):
-        raise InputError("还没有可重验的稿。请先点「一键演示」或「开始改稿」。")
+        raise InputError("还没有可重验的稿。请先在第 1 步写好口播，再点「开始改稿」。")
     strategy, cps, ratio = normalize_settings(strategy, chars_per_sec, expand_short_ratio)
     updated = copy.deepcopy(fit)
     updated["strategy"] = strategy
