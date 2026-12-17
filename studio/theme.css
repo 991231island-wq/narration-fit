@@ -591,8 +591,50 @@ button.secondary:hover,
 }
 
 .nf-mark-add {
-  align-items: flex-end !important;
-  gap: 10px !important;
+  align-items: center !important;
+  gap: 12px !important;
+  flex-wrap: wrap !important;
+}
+
+.nf-seconds {
+  align-items: center !important;
+  gap: 8px !important;
+  flex: 0 1 auto !important;
+  width: auto !important;
+  min-width: 0 !important;
+}
+
+.nf-seconds > .form,
+.nf-seconds > .styler {
+  align-items: center !important;
+  gap: 8px !important;
+  flex-wrap: nowrap !important;
+}
+
+#mark-time {
+  flex: 0 0 auto !important;
+  width: 160px !important;
+  min-width: 140px !important;
+  max-width: 180px !important;
+}
+
+.nf-unit-wrap {
+  flex: 0 0 auto !important;
+  width: auto !important;
+  min-width: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+.nf-unit {
+  color: var(--ck-text);
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1;
+  white-space: nowrap;
 }
 
 .nf-time-block {

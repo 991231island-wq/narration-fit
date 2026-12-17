@@ -1043,13 +1043,22 @@ def build_ui() -> gr.Blocks:
             )
             with gr.Group(visible=True, elem_classes=["nf-zone", "nf-mark-zone"]) as mark_zone:
                 with gr.Row(elem_classes=["nf-mark-add"]):
-                    mark_time = gr.Number(
-                        value=None,
-                        label="秒",
-                        elem_id="mark-time",
-                        precision=2,
-                        minimum=0,
-                    )
+                    with gr.Row(elem_classes=["nf-seconds"]):
+                        mark_time = gr.Number(
+                            value=None,
+                            label="时间点",
+                            show_label=False,
+                            elem_id="mark-time",
+                            precision=2,
+                            minimum=0,
+                            scale=0,
+                            min_width=140,
+                        )
+                        gr.HTML(
+                            '<span class="nf-unit">秒</span>',
+                            padding=False,
+                            elem_classes=["nf-unit-wrap"],
+                        )
                     btn_typed = gr.Button(
                         "添加标记",
                         variant="secondary",

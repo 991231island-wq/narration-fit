@@ -226,6 +226,8 @@ class StudioDryRunTests(unittest.TestCase):
         self.assertNotIn("口播全文", app_source)
         self.assertIn("确定分段", app_source)
         self.assertIn("添加标记", app_source)
+        self.assertIn('class="nf-unit">秒', app_source)
+        self.assertNotIn('label="秒"', app_source)
         self.assertIn("先上传视频。在时间轴空处用鼠标打点", app_source)
         self.assertNotIn("一键演示", app_source)
         self.assertNotIn("用这个时间标记", app_source)
